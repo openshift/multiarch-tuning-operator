@@ -1,5 +1,8 @@
+# BUILD_IMAGE must match the context image in rpms.in.yaml: the hermetic lockfile is
+# resolved against it, so a different tag here would make the lockfile stale.
 ARG BUILD_IMAGE=registry.access.redhat.com/ubi9/go-toolset:1.26
-ARG RUNTIME_IMAGE=registry.access.redhat.com/ubi9/ubi-minimal:latest
+ARG RUNTIME_IMAGE=registry.access.redhat.com/ubi9/ubi-micro:latest
+ARG RUNTIME_TOOLS_IMAGE=registry.access.redhat.com/ubi9/ubi:latest
 FROM ${BUILD_IMAGE} as builder
 ARG TARGETOS
 ARG TARGETARCH
@@ -40,13 +43,32 @@ COPY pkg/ pkg/
 RUN GOGC=75 CGO_ENABLED=1 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -a -o manager cmd/main.go
 RUN GOGC=75 CGO_ENABLED=1 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -a -o enoexec-daemon cmd/enoexec-daemon/main.go
 
+# Populate UBI micro using the separate tools stage; no package manager is shipped.
+FROM ${RUNTIME_IMAGE} as runtime-base
 
-# Use UBI minimal as base image to package the manager binary
-FROM ${RUNTIME_IMAGE}
+FROM ${RUNTIME_TOOLS_IMAGE} as runtime-rootfs
+COPY --from=runtime-base / /mnt/rootfs
+# Use tools-stage repos (prefetched by Konflux), not the public repos inside the installroot.
+RUN dnf install -y --installroot /mnt/rootfs \
+        --setopt=reposdir=/etc/yum.repos.d \
+        --setopt install_weak_deps=False --setopt tsflags=nodocs \
+        gpgme gnupg2 ca-certificates openssl-libs && \
+    dnf --installroot /mnt/rootfs clean all && \
+    rm -rf /mnt/rootfs/var/cache/dnf /mnt/rootfs/var/log/dnf* /mnt/rootfs/var/log/hawkey.log
+
+# Assemble in the tools stage so neither Python nor a shell is shipped.
+FROM runtime-rootfs as trimmer
+COPY --from=builder /workspace/manager /mnt/rootfs/manager
+COPY --from=builder /workspace/enoexec-daemon /mnt/rootfs/enoexec-daemon
+COPY LICENSE /mnt/rootfs/licenses/license.txt
+COPY hack/trim-runtime.py hack/test_trim_runtime.py /
+RUN PYTHONDONTWRITEBYTECODE=1 python3 /test_trim_runtime.py && \
+    python3 /trim-runtime.py /mnt/rootfs /runtime
+
+# Final minimal image with no shell, no package manager, no unnecessary files.
+FROM scratch
+COPY --from=trimmer /runtime/ /
 WORKDIR /
-COPY --from=builder /workspace/manager .
-COPY --from=builder /workspace/enoexec-daemon .
-COPY LICENSE /licenses/license.txt
 
 USER 65532:65532
 LABEL com.redhat.component="Multiarch Tuning Operator"

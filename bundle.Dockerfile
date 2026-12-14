@@ -1,5 +1,5 @@
 FROM registry.access.redhat.com/ubi9/go-toolset:1.26.7 as builder
-ARG IMG=registry.redhat.io/multiarch-tuning/multiarch-tuning-rhel9-operator@sha256:0eb73a24c57b43c57fd89418ad507d3939e00e620f38f82bbce303afbe960099
+ARG IMG=registry.redhat.io/multiarch-tuning/multiarch-tuning-rhel9-operator@sha256:4265467ce0349085b6020fe405ef1b66fc777d5db240e5160fcbfc63f57f4b24
 ARG ORIGINAL_IMG=registry.ci.openshift.org/origin/multiarch-tuning-operator:v1.x
 USER 0
 WORKDIR /code

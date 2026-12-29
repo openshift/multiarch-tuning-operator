@@ -83,6 +83,9 @@ channel_section() {
     ' "$1"
 }
 
+# shellcheck source=lib/csv-name.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib/csv-name.sh"
+
 # Ensure version starts with "v"
 if [[ "$INPUT_VERSION" != v* ]]; then
   VERSION="v$INPUT_VERSION"
@@ -90,12 +93,20 @@ else
   VERSION="$INPUT_VERSION"
 fi
 
-if ! [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(\+[A-Za-z0-9][A-Za-z0-9._-]*)?$ ]]; then
-    echo "Error: invalid version '$INPUT_VERSION' (expected X.Y.Z, optionally with a +commit suffix)"
+SEMVER="${VERSION#v}"
+if ! validate_semver "$SEMVER"; then
+    echo "Error: invalid version '$INPUT_VERSION' (expected X.Y.Z[-prerelease][+build])"
     exit 1
 fi
 
-ENTRY_NAME="multiarch-tuning-operator.$VERSION"
+# spec.version keeps the full semver (including +build metadata). Kubernetes
+# object names must be RFC 1123 subdomains, so '+' is mapped to '-'
+# (openshift/multiarch-tuning-operator#657).
+if ! ENTRY_NAME=$(csv_object_name "$SEMVER"); then
+    echo "Error: cannot derive a valid Kubernetes CSV name from version '$INPUT_VERSION'"
+    exit 1
+fi
+echo "Channel entry name: $ENTRY_NAME (spec.version stays: $SEMVER)"
 
 TARGETS=$(select_targets) || exit 1
 
@@ -109,8 +120,22 @@ for dir in $TARGETS; do
 
   echo "Processing $YAML_PATH"
 
-  # Skip catalogs whose channel already contains this entry (idempotent reruns)
+  # Skip catalogs whose channel already contains this entry (idempotent reruns).
+  # Guard against name collisions: '+'->'-' mapping is not injective, so the
+  # same object name may already be bound to a different spec.version
+  # (e.g. 1.4.1+abc vs 1.4.1-abc). Refuse rather than silently reuse it.
   if channel_section "$YAML_PATH" | grep -q "name: $ENTRY_NAME\$"; then
+    BOUND_VERSION=$(awk -v target="$ENTRY_NAME" '
+      /^---$/ { name=""; ver=""; pkg=0; next }
+      /^name: / && name=="" { name=$2; next }
+      /^[ \t]+packageName: multiarch-tuning-operator[ \t]*$/ { pkg=1; next }
+      pkg && /^[ \t]+version:[ \t]+[^ \t]/ { ver=$2; pkg=0; next }
+      /^schema: olm.bundle/ { if (name==target) { print ver; exit } }
+    ' "$YAML_PATH")
+    if [ -n "$BOUND_VERSION" ] && [ "$BOUND_VERSION" != "$SEMVER" ]; then
+      echo "Error: CSV name collision in $YAML_PATH: '$ENTRY_NAME' is already bound to version '$BOUND_VERSION' (attempted '$SEMVER')" >&2
+      exit 1
+    fi
     echo "$YAML_PATH already contains $ENTRY_NAME, skipping"
     continue
   fi

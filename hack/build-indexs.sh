@@ -2,6 +2,9 @@
 
 set -euo pipefail
 
+# shellcheck source=lib/csv-name.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib/csv-name.sh"
+
 if [[ $# -lt 1 ]]; then
     echo "Usage: $0 <snapshot-or-image> [targets...]" >&2
     exit 1
@@ -158,6 +161,41 @@ for dir in $TARGETS; do
         rm -f "$render_tmp"
         popd > /dev/null
         exit 1
+    fi
+
+    # Reject invalid Kubernetes object names before they reach the catalog
+    # (openshift/multiarch-tuning-operator#657). The bundle name must be a
+    # valid RFC 1123 subdomain and must match the package version via the
+    # '+'->'-' mapping; '+' itself is never allowed in object names.
+    RENDER_NAME="$(awk '/^name: /{print $2; exit}' "$render_tmp")"
+    RENDER_VERSION="$(awk '/^  version: /{print $2; exit}' "$render_tmp")"
+    if [ -z "$RENDER_NAME" ]; then
+        echo "Error: could not extract bundle name from rendered output for $dir" >&2
+        rm -f "$render_tmp"
+        popd > /dev/null
+        exit 1
+    fi
+    if ! validate_rfc1123 "$RENDER_NAME"; then
+        echo "Error: rendered bundle name '$RENDER_NAME' is not a valid RFC 1123 subdomain" >&2
+        rm -f "$render_tmp"
+        popd > /dev/null
+        exit 1
+    fi
+    if [ -n "$RENDER_VERSION" ]; then
+        if ! EXPECTED_NAME=$(csv_object_name "$RENDER_VERSION"); then
+            echo "Error: rendered package version '$RENDER_VERSION' is not valid semver" >&2
+            rm -f "$render_tmp"
+            popd > /dev/null
+            exit 1
+        fi
+        if [ "$RENDER_NAME" != "$EXPECTED_NAME" ]; then
+            echo "Error: rendered bundle name '$RENDER_NAME' does not match expected '$EXPECTED_NAME' for version '$RENDER_VERSION'" >&2
+            rm -f "$render_tmp"
+            popd > /dev/null
+            exit 1
+        fi
+    else
+        echo "Warning: no package version found in rendered output for $dir; skipped name/version consistency check" >&2
     fi
 
     echo "" >> index.yaml

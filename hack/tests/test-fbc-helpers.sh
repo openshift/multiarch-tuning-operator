@@ -80,6 +80,17 @@ schema: olm.bundle
 EOF2
     exit 0
 fi
+if [ "${OPM_STUB_MODE:-}" == "badname" ]; then
+    cat <<EOF2
+image: quay.io/redhat-user-workloads/multiarch-tuning-ope-tenant/multiarch-tuning-operator-bundle@sha256:${DIGEST}
+name: multiarch-tuning-operator.v1.4.2+abc1234
+package:
+  name: multiarch-tuning-operator
+  version: 1.4.2+abc1234
+schema: olm.bundle
+EOF2
+    exit 0
+fi
 cat <<EOF2
 image: quay.io/redhat-user-workloads/multiarch-tuning-ope-tenant/multiarch-tuning-operator-bundle@sha256:${DIGEST}
 name: multiarch-tuning-operator.v1.4.2
@@ -165,6 +176,12 @@ unset OPM_STUB_MODE
 unchanged fbc-v4-22 "no partial edits on rewrite verification failure"
 
 setup_work
+export OPM_STUB_MODE=badname
+run_fail "invalid '+' bundle name is rejected before publishing" ./hack/build-indexs.sh "$TEST_IMAGE" 4.22
+unset OPM_STUB_MODE
+unchanged fbc-v4-22 "no partial edits on invalid object name"
+
+setup_work
 run_ok "make build-index forwards TARGETS" env make -C "$WORK" build-index SNAPSHOT="$TEST_IMAGE" TARGETS=4.22
 contains "$IDX" "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" "make target updated the selected catalog"
 unchanged fbc-v4-16 "make target left the excluded catalog unchanged"
@@ -195,7 +212,95 @@ setup_work
 run_fail "RHEL 10 input cannot target an older catalog" env FBC_OS=rhel10 ./hack/update-graph.sh 1.4.2 4.16
 setup_work
 run_ok "commit-based patch version is accepted" ./hack/update-graph.sh 1.4.2+abc1234 4.22
-contains "$IDX" "  - name: multiarch-tuning-operator.v1.4.2+abc1234" "commit-suffixed entry added"
+contains "$IDX" "  - name: multiarch-tuning-operator.v1.4.2-abc1234" "commit-suffixed entry added with '-' object name"
+contains "$IDX" "replaces: multiarch-tuning-operator.v1.4.1" "patch entry replaces the clean version"
+if grep -q "multiarch-tuning-operator.v1.4.2+abc1234" "$WORK/$IDX"; then
+    fail "no '+' remains in channel entry names"
+else
+    pass "no '+' remains in channel entry names"
+fi
+AFTER_PATCH=$(state)
+run_ok "patch version rerun is idempotent" ./hack/update-graph.sh 1.4.2+abc1234 4.22
+[ "$(state)" == "$AFTER_PATCH" ] && pass "no duplicate patch entries on rerun" || fail "no duplicate patch entries on rerun"
+
+# Prerelease+build version maps both separators to '-'
+setup_work
+run_ok "prerelease+build version is accepted" ./hack/update-graph.sh 1.4.2-rc.1+abc1234 4.22
+contains "$IDX" "  - name: multiarch-tuning-operator.v1.4.2-rc.1-abc1234" "prerelease+build entry name maps '+' to '-'"
+
+# Name collision: 1.4.2-abc1234 (prerelease) and 1.4.2+abc1234 (build metadata)
+# produce the same object name. A channel entry already bound to a different
+# spec.version must be rejected, not silently reused.
+setup_work
+# Seed the selected catalog with a channel entry AND a bundle already bound to
+# object name v1.4.2-abc1234 but spec.version 1.4.2-abc1234 (a prerelease).
+awk '
+  /^  - name: multiarch-tuning-operator.v1.4.1$/ && !done {
+    print "  - name: multiarch-tuning-operator.v1.4.2-abc1234"
+    print "    replaces: multiarch-tuning-operator.v1.4.1"
+    done=1
+  }
+  { print }
+' "$WORK/$IDX" > "$WORK/$IDX.tmp" && mv "$WORK/$IDX.tmp" "$WORK/$IDX"
+cat >> "$WORK/$IDX" <<'EOF'
+---
+image: registry.redhat.io/multiarch-tuning/multiarch-tuning-operator-bundle@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+name: multiarch-tuning-operator.v1.4.2-abc1234
+package: multiarch-tuning-operator
+properties:
+- type: olm.package
+  value:
+    packageName: multiarch-tuning-operator
+    version: 1.4.2-abc1234
+schema: olm.bundle
+EOF
+run_fail "colliding object name bound to different version is rejected" ./hack/update-graph.sh 1.4.2+abc1234 4.22
+
+# Uppercase build metadata produces an invalid RFC 1123 object name
+setup_work
+run_fail "uppercase build metadata rejected (invalid object name)" ./hack/update-graph.sh 1.4.2+ABC1234 4.22
+
+# ── fix-invalid-csv-names.sh ─────────────────────────────────────
+echo "── fix-invalid-csv-names.sh ──"
+
+setup_work
+# Seed an uninstallable '+' channel entry and its bundle block (issue #657 shape)
+awk '
+  /^  - name: multiarch-tuning-operator.v1.4.1$/ && !done {
+    print "  - name: multiarch-tuning-operator.v1.4.1+6ad7ae9"
+    print "    replaces: multiarch-tuning-operator.v1.4.1"
+    done=1
+  }
+  { print }
+' "$WORK/$IDX" > "$WORK/$IDX.tmp" && mv "$WORK/$IDX.tmp" "$WORK/$IDX"
+cat >> "$WORK/$IDX" <<'EOF'
+---
+image: registry.redhat.io/multiarch-tuning/multiarch-tuning-operator-bundle@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+name: multiarch-tuning-operator.v1.4.1+6ad7ae9
+package: multiarch-tuning-operator
+properties:
+- type: olm.package
+  value:
+    packageName: multiarch-tuning-operator
+    version: 1.4.1+6ad7ae9
+schema: olm.bundle
+EOF
+
+run_ok "remediation script removes invalid entries" bash "$REPO_ROOT/hack/fix-invalid-csv-names.sh"
+if grep -q "6ad7ae9" "$WORK/$IDX"; then
+    fail "no trace of invalid version remains"
+else
+    pass "no trace of invalid version remains"
+fi
+contains "$IDX" "  - name: multiarch-tuning-operator.v1.4.1" "valid channel entries preserved"
+if grep -q "sha256:dddd" "$WORK/$IDX"; then
+    fail "invalid bundle block removed"
+else
+    pass "invalid bundle block removed"
+fi
+AFTER_FIX=$(state)
+run_ok "remediation rerun is idempotent" bash "$REPO_ROOT/hack/fix-invalid-csv-names.sh"
+[ "$(state)" == "$AFTER_FIX" ] && pass "no changes on remediation rerun" || fail "no changes on remediation rerun"
 
 # ── Summary ─────────────────────────────────────────────────────
 echo ""

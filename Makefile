@@ -209,6 +209,10 @@ vendor: ## Run go mod vendor
 test: manifests generate envtest fmt vet goimports gosec lint unit ## Run tests.
 	echo "Done"
 
+.PHONY: test-release-names
+test-release-names: ## Test release naming helpers and version-bump scripts (issue #657)
+	bash hack/tests/test-release-names.sh
+
 ##@ Build
 
 .PHONY: build

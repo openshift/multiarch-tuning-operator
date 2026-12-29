@@ -393,6 +393,37 @@ else
     pass "No grep -A patterns in FBC pipeline"
 fi
 
+# CSV/object names must map '+' to '-' (issue #657): spec.version keeps the
+# full semver, Kubernetes object names must be RFC 1123 subdomains.
+echo ""
+echo "── CSV name mapping (issue #657) ──"
+
+if grep -qF 'CSV_SAFE_VERSION="${VERSION_NO_V//+/-}"' "$PIPELINE_FILE"; then
+    pass "FBC pipeline derives CSV-safe names ('+' -> '-')"
+else
+    fail "FBC pipeline derives CSV-safe names ('+' -> '-')"
+fi
+
+if grep -qF 'ENTRY_NAME="multiarch-tuning-operator.v${VERSION_NO_V}"' "$PIPELINE_FILE"; then
+    fail "FBC pipeline must not use raw spec.version for object names"
+else
+    pass "FBC pipeline does not use raw spec.version for object names"
+fi
+
+if grep -qF 'BUNDLE_NAME="multiarch-tuning-operator.v${VERSION_NO_V}"' "$PIPELINE_FILE"; then
+    fail "FBC pipeline must not use raw spec.version for bundle names"
+else
+    pass "FBC pipeline does not use raw spec.version for bundle names"
+fi
+
+# Patch-release detection must key off the '+' in spec.version, and channel
+# patch entries are matched by their '-' object names.
+if grep -qF 'grep "name: multiarch-tuning-operator.v${BASE_VERSION}-"' "$PIPELINE_FILE"; then
+    pass "FBC pipeline matches patch channel entries by '-' object names"
+else
+    fail "FBC pipeline matches patch channel entries by '-' object names"
+fi
+
 # ── Test: build pipelines fetch tags in clone-repository ────────────
 echo ""
 echo "── Build pipeline clone-repository fetchTags ──"

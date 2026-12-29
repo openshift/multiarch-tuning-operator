@@ -193,7 +193,16 @@ spec:
               VERSION="$(params.VERSION)"
               # Remove 'v' prefix for catalog entry name
               VERSION_NO_V="${VERSION#v}"
-              ENTRY_NAME="multiarch-tuning-operator.v${VERSION_NO_V}"
+
+              # Kubernetes object names must be RFC 1123 subdomains; '+' from
+              # semver build metadata is mapped to '-' (issue #657). spec.version
+              # keeps the full semver with '+'.
+              CSV_SAFE_VERSION="${VERSION_NO_V//+/-}"
+              ENTRY_NAME="multiarch-tuning-operator.v${CSV_SAFE_VERSION}"
+              if [[ ! "$ENTRY_NAME" =~ ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$ ]]; then
+                echo "❌ ERROR: invalid CSV/object name '$ENTRY_NAME' derived from version '$VERSION'"
+                exit 1
+              fi
 
               echo "Checking if version $ENTRY_NAME exists in channel graph..."
 
@@ -211,6 +220,22 @@ spec:
               done
 
               if [ "$VERSION_IN_CHANNEL" = true ]; then
+                # Collision guard: the same object name must not already be
+                # bound to a different spec.version (e.g. 1.4.1+abc and
+                # 1.4.1-abc both map to ...v1.4.1-abc).
+                for check_file in fbc-v*/catalog/multiarch-tuning-operator/index.yaml; do
+                  BOUND_VERSION=$(awk -v target="$ENTRY_NAME" '
+                    /^---$/ { name=""; ver=""; pkg=0; next }
+                    /^name: / && name=="" { name=$2; next }
+                    /^[ \t]+packageName: multiarch-tuning-operator[ \t]*$/ { pkg=1; next }
+                    pkg && /^[ \t]+version:[ \t]+[^ \t]/ { ver=$2; pkg=0; next }
+                    /^schema: olm.bundle/ { if (name==target) { print ver; exit } }
+                  ' "$check_file")
+                  if [ -n "$BOUND_VERSION" ] && [ "$BOUND_VERSION" != "$VERSION_NO_V" ]; then
+                    echo "❌ ERROR: CSV name collision: '$ENTRY_NAME' is already bound to version '$BOUND_VERSION' (attempted '$VERSION_NO_V')"
+                    exit 1
+                  fi
+                done
                 echo "✅ Version $ENTRY_NAME already exists in channel graph"
                 echo "This version has already been released - skipping all FBC updates"
                 touch /workspace/skip-all-updates
@@ -234,7 +259,8 @@ spec:
 
               VERSION="$(params.VERSION)"
               VERSION_NO_V="${VERSION#v}"
-              BUNDLE_NAME="multiarch-tuning-operator.v${VERSION_NO_V}"
+              # Object names map '+' to '-' (issue #657); spec.version keeps '+'.
+              BUNDLE_NAME="multiarch-tuning-operator.v${VERSION_NO_V//+/-}"
 
               echo "Checking if bundle $BUNDLE_NAME exists from a previous pipeline run..."
 
@@ -381,9 +407,19 @@ spec:
 
               VERSION="$(params.VERSION)"
               VERSION_NO_V="${VERSION#v}"
-              ENTRY_NAME="multiarch-tuning-operator.v${VERSION_NO_V}"
 
-              echo "Updating channel graph with version: $VERSION_NO_V"
+              # Kubernetes object names must be RFC 1123 subdomains; '+' from
+              # semver build metadata is mapped to '-' (issue #657). Patch
+              # detection below still uses the '+' in spec.version
+              # (VERSION_NO_V), never the object name.
+              CSV_SAFE_VERSION="${VERSION_NO_V//+/-}"
+              ENTRY_NAME="multiarch-tuning-operator.v${CSV_SAFE_VERSION}"
+              if [[ ! "$ENTRY_NAME" =~ ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$ ]]; then
+                echo "❌ ERROR: invalid CSV/object name '$ENTRY_NAME' derived from version '$VERSION'"
+                exit 1
+              fi
+
+              echo "Updating channel graph with version: $VERSION_NO_V (entry: $ENTRY_NAME)"
 
               # Verify pre-installed tools
               echo "Checking pre-installed tools..."
@@ -470,7 +506,7 @@ spec:
                       # Check if other patches exist in this specific catalog file's channel section
                       # Extract only the channel entries section to avoid matching bundle entries added by BUILD-INDEXES
                       CHANNEL_PATCHES=$(extract_channel_section "$index_file" | \
-                          grep "name: multiarch-tuning-operator.v${BASE_VERSION}+" || true)
+                          grep "name: multiarch-tuning-operator.v${BASE_VERSION}-" || true)
 
                       if [ -n "$CHANNEL_PATCHES" ]; then
                           echo "Other patches exist in $index_file channel - will skip older patches"
@@ -490,12 +526,13 @@ spec:
                       # Skips: all older patches (excluding clean version - it's a milestone)
 
                       # Find all existing patch versions for this base version
-                      # IMPORTANT: Only collect patch versions (with +), NEVER clean versions
-                      # Clean versions are permanent milestones that cannot be skipped
-                      # File order is insertion order (newest first)
-                      # Exclude the version we're currently adding
+                      # IMPORTANT: Only collect patch versions (object names carry
+                      # the build metadata with '-' in place of '+'), NEVER clean
+                      # versions. Clean versions are permanent milestones that
+                      # cannot be skipped. File order is insertion order (newest
+                      # first). Exclude the version we're currently adding.
                       ALL_PATCHES=$(extract_channel_section "$index_file" | \
-                          grep "name: multiarch-tuning-operator.v${BASE_VERSION}+" | \
+                          grep "name: multiarch-tuning-operator.v${BASE_VERSION}-" | \
                           sed 's/.*name: //' | sed 's/^[[:space:]]*//' | \
                           grep -v "^${ENTRY_NAME}$" || true)
 
